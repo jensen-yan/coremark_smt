@@ -1,0 +1,177 @@
+diff --git a/am/arch/riscv64-xs-dual.mk b/am/arch/riscv64-xs-dual.mk
+index a7400603..9ff2406f 100644
+--- a/am/arch/riscv64-xs-dual.mk
++++ b/am/arch/riscv64-xs-dual.mk
+@@ -18,7 +18,6 @@ AM_SRCS := noop/isa/riscv/trm.c \
+            xs/isa/riscv/mpe.c \
+            xs/isa/riscv/clint.c \
+            xs/isa/riscv/pmp.c \
+-           xs/isa/riscv/plic.c \
+            xs/isa/riscv/pma.c \
+            xs/isa/riscv/cache.c \
+            xs/isa/riscv/boot/start_dual.S
+diff --git a/apps/coremark/Makefile b/apps/coremark/Makefile
+index 1c86c553..d3f33265 100644
+--- a/apps/coremark/Makefile
++++ b/apps/coremark/Makefile
+@@ -5,4 +5,19 @@ CFLAGS += -DITERATIONS=$(ITERATIONS)
+ NAME = coremark-$(ITERATIONS)-iteration
+ endif
+ 
++ifdef QUIET
++CFLAGS += -DCOREMARK_QUIET=$(QUIET)
++NAME := $(NAME)-quiet
++endif
++
++ifdef DUAL_HART
++CFLAGS += -DCOREMARK_DUAL_HART=$(DUAL_HART)
++NAME := $(NAME)-dual-hart
++endif
++
++# Keep object files for differently configured images separate. The generic AM
++# build directory is ARCH-only and otherwise reuses stale objects when
++# ITERATIONS, QUIET, or DUAL_HART changes.
++DST_DIR := $(CURDIR)/build/$(ARCH)/$(NAME)/
++
+ include $(AM_HOME)/Makefile.app
+diff --git a/apps/coremark/include/core_portme.h b/apps/coremark/include/core_portme.h
+index 869a39f2..bce29161 100755
+--- a/apps/coremark/include/core_portme.h
++++ b/apps/coremark/include/core_portme.h
+@@ -11,7 +11,20 @@
+ #ifndef ITERATIONS
+ #define ITERATIONS 10
+ #endif
++
++#ifndef COREMARK_QUIET
++#define COREMARK_QUIET 0
++#endif
++
++#ifndef COREMARK_DUAL_HART
++#define COREMARK_DUAL_HART 0
++#endif
++
++#if COREMARK_DUAL_HART
++#define MEM_METHOD MEM_STACK
++#else
+ #define MEM_METHOD MEM_STATIC
++#endif
+ 
+ /************************/
+ /* Data types and settings */
+diff --git a/apps/coremark/include/coremark.h b/apps/coremark/include/coremark.h
+index 14cb2522..ca9a187a 100755
+--- a/apps/coremark/include/coremark.h
++++ b/apps/coremark/include/coremark.h
+@@ -40,7 +40,9 @@ El Dorado Hills, CA, 95762
+ #if HAS_STDIO
+ #include <stdio.h>
+ #endif
+-#if HAS_PRINTF
++#if COREMARK_QUIET
++#define ee_printf(...) ((void)0)
++#elif HAS_PRINTF
+ #define ee_printf printf
+ #endif
+ 
+@@ -171,4 +173,3 @@ ee_u16 core_bench_state(ee_u32 blksize, ee_u8 *memblock,
+ /* matrix benchmark functions */
+ ee_u32 core_init_matrix(ee_u32 blksize, void *memblk, ee_s32 seed, mat_params *p);
+ ee_u16 core_bench_matrix(mat_params *p, ee_s16 seed, ee_u16 crc);
+-
+diff --git a/apps/coremark/src/core_main.c b/apps/coremark/src/core_main.c
+index 3f08f8a9..8cf41435 100755
+--- a/apps/coremark/src/core_main.c
++++ b/apps/coremark/src/core_main.c
+@@ -21,6 +21,27 @@ El Dorado Hills, CA, 95762
+ */
+ #include "coremark.h"
+ 
++#if COREMARK_DUAL_HART
++#include <am.h>
++#include <xsextra.h>
++
++#define COREMARK_HARTS 2
++
++static volatile intptr_t coremark_ready_count;
++static volatile intptr_t coremark_done_count;
++static volatile intptr_t coremark_error_count;
++
++static void
++coremark_barrier(volatile intptr_t *count)
++{
++	_atomic_add(count, 1);
++	while (*count < COREMARK_HARTS) {
++		asm volatile("nop");
++	}
++	asm volatile("fence" ::: "memory");
++}
++#endif
++
+ /* Function: iterate
+ 	Run the benchmark for a specified number of iterations.
+ 
+@@ -217,6 +238,9 @@ MAIN_RETURN_TYPE main(int argc, char *argv[]) {
+ 		results[0].iterations*=1+10/divisor;
+ 	}
+ 	/* perform actual benchmark */
++#if COREMARK_DUAL_HART
++	coremark_barrier(&coremark_ready_count);
++#endif
+ 	start_time();
+ #if (MULTITHREAD>1)
+ 	if (default_num_contexts>MULTITHREAD) {
+@@ -235,6 +259,9 @@ MAIN_RETURN_TYPE main(int argc, char *argv[]) {
+ #endif
+ 	stop_time();
+ 	total_time=get_time();
++#if COREMARK_QUIET
++	(void)total_time;
++#endif
+ 	/* get a function of the input to report */
+ 	seedcrc=crc16(results[0].seed1,seedcrc);
+ 	seedcrc=crc16(results[0].seed2,seedcrc);
+@@ -334,7 +361,18 @@ MAIN_RETURN_TYPE main(int argc, char *argv[]) {
+ 	/* And last call any target specific code for finalizing */
+ 	portable_fini(&(results[0].port));
+ 
+-	return MAIN_RETURN_VAL;
++#if COREMARK_DUAL_HART
++	if (total_errors != 0) {
++		_atomic_add(&coremark_error_count, 1);
++	}
++	coremark_barrier(&coremark_done_count);
++	if (_cpu() != 0) {
++		while (1) {
++			asm volatile("nop");
++		}
++	}
++	return coremark_error_count == 0 ? 0 : 1;
++#else
++	return total_errors == 0 ? 0 : 1;
++#endif
+ }
+-
+-
+diff --git a/apps/coremark/src/core_portme.c b/apps/coremark/src/core_portme.c
+index 3378d977..aebdfa94 100755
+--- a/apps/coremark/src/core_portme.c
++++ b/apps/coremark/src/core_portme.c
+@@ -37,7 +37,11 @@
+ #define EE_TICKS_PER_SEC (NSECS_PER_SEC / TIMER_RES_DIVIDER)
+ 
+ /** Define Host specific (POSIX), or target specific global time variables. */
+-unsigned long start_time_val, stop_time_val;
++#if COREMARK_DUAL_HART
++static __thread unsigned long start_time_val, stop_time_val;
++#else
++static unsigned long start_time_val, stop_time_val;
++#endif
+ 
+ /* Function : start_time
+ 	This function will be called right before starting the timed portion of the benchmark.
+@@ -104,4 +108,3 @@ void portable_fini(core_portable *p)
+ 	p->portable_id=0;
+ }
+ 
+-
